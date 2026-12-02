@@ -165,6 +165,16 @@ void IGFX::deinit() {
 		submodule->deinit();
 }
 
+// EXPERIMENTAL GuC/ME handshake bypass for Apple's AppleIntelKBLGraphics (igfxfw=2 only).
+// igfxgucnome=1 (default for -igfxgucnome): only skip the final wait for ME register 0xC0F4 == 0x1FF.
+// igfxgucnome=2: also skip the ME wake / key-hash-injected handshake steps.
+static int gucNoMEMode() {
+	int mode = 0;
+	if (PE_parse_boot_argn("igfxgucnome", &mode, sizeof(mode)))
+		return mode;
+	return checkKernelArgument("-igfxgucnome") ? 1 : 0;
+}
+
 void IGFX::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	bool switchOffGraphics = false;
 	bool switchOffFramebuffer = false;
@@ -258,6 +268,8 @@ void IGFX::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 				return true;
 			if (checkKernelArgument("-igfxgucnome"))
 				return true;
+			if (gucNoMEMode() != 0)
+				return true;
 			return false;
 		};
 
@@ -327,6 +339,34 @@ bool IGFX::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 				patcher.clearError();
 			} else {
 				SYSLOG("igfx", "GuC noME: hash patch applied");
+			}
+		}
+
+		if (fwLoadMode == FW_APPLE && gucNoMEMode() != 0) {
+			// All sites: `... ; jcc/jne <skip>` turned into an unconditional jmp (5 bytes + nop).
+			static const uint8_t findWait[]  {0x81, 0xFB, 0xFF, 0x01, 0x00, 0x00, 0x0F, 0x84, 0x41, 0x01, 0x00, 0x00};
+			static const uint8_t replWait[]  {0x81, 0xFB, 0xFF, 0x01, 0x00, 0x00, 0xE9, 0x42, 0x01, 0x00, 0x00, 0x90};
+			static const uint8_t findWake[]  {0xF6, 0x80, 0x48, 0x11, 0x00, 0x00, 0x10, 0x0F, 0x85, 0x93, 0x00, 0x00, 0x00};
+			static const uint8_t replWake[]  {0xF6, 0x80, 0x48, 0x11, 0x00, 0x00, 0x10, 0xE9, 0x94, 0x00, 0x00, 0x00, 0x90};
+			static const uint8_t findHash[]  {0x41, 0xF6, 0x84, 0x24, 0x48, 0x11, 0x00, 0x00, 0x10, 0x0F, 0x85, 0xC9, 0x00, 0x00, 0x00};
+			static const uint8_t replHash[]  {0x41, 0xF6, 0x84, 0x24, 0x48, 0x11, 0x00, 0x00, 0x10, 0xE9, 0xCA, 0x00, 0x00, 0x00, 0x90};
+
+			auto apply = [&](const char *name, const uint8_t *find, const uint8_t *repl, size_t len) {
+				KernelPatcher::LookupPatch lp {currentGraphics, find, repl, len, 1};
+				patcher.applyLookupPatch(&lp);
+				if (patcher.getError() != KernelPatcher::Error::NoError) {
+					SYSLOG("igfx", "GuC noME: %s patch failed %d", name, patcher.getError());
+					patcher.clearError();
+				} else {
+					SYSLOG("igfx", "GuC noME: %s patch applied", name);
+				}
+			};
+
+			if (gucNoMEMode() == 1) {
+				apply("wait", findWait, replWait, sizeof(findWait));
+			} else {
+				apply("wake", findWake, replWake, sizeof(findWake));
+				apply("hash", findHash, replHash, sizeof(findHash));
 			}
 		}
 
