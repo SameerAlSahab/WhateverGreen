@@ -256,6 +256,8 @@ void IGFX::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 				return true;
 			if (disableIGTelemetry)
 				return true;
+			if (checkKernelArgument("-igfxgucnome"))
+				return true;
 			return false;
 		};
 
@@ -300,6 +302,31 @@ bool IGFX::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 			} else {
 				SYSLOG("igfx", "failed to resolve __ZN18IGTelemetryManager16prepareTelemetryE code %d", patcher.getError());
 				patcher.clearError();
+			}
+		}
+
+		// EXPERIMENTAL: make Apple's GuC loader skip the ME handshake (wake ME + hash wait).
+		// Both sites are `test byte [reg+0x1148], 0x10; jne <skip>`; turn the jne into an unconditional jmp.
+		if (fwLoadMode == FW_APPLE && checkKernelArgument("-igfxgucnome")) {
+			static const uint8_t findWake[]  {0xF6, 0x80, 0x48, 0x11, 0x00, 0x00, 0x10, 0x0F, 0x85, 0x93, 0x00, 0x00, 0x00};
+			static const uint8_t replWake[]  {0xF6, 0x80, 0x48, 0x11, 0x00, 0x00, 0x10, 0xE9, 0x94, 0x00, 0x00, 0x00, 0x90};
+			static const uint8_t findHash[]  {0x41, 0xF6, 0x84, 0x24, 0x48, 0x11, 0x00, 0x00, 0x10, 0x0F, 0x85, 0xC9, 0x00, 0x00, 0x00};
+			static const uint8_t replHash[]  {0x41, 0xF6, 0x84, 0x24, 0x48, 0x11, 0x00, 0x00, 0x10, 0xE9, 0xCA, 0x00, 0x00, 0x00, 0x90};
+			KernelPatcher::LookupPatch pWake {currentGraphics, findWake, replWake, sizeof(findWake), 1};
+			patcher.applyLookupPatch(&pWake);
+			if (patcher.getError() != KernelPatcher::Error::NoError) {
+				SYSLOG("igfx", "GuC noME: wake patch failed %d", patcher.getError());
+				patcher.clearError();
+			} else {
+				SYSLOG("igfx", "GuC noME: wake patch applied");
+			}
+			KernelPatcher::LookupPatch pHash {currentGraphics, findHash, replHash, sizeof(findHash), 1};
+			patcher.applyLookupPatch(&pHash);
+			if (patcher.getError() != KernelPatcher::Error::NoError) {
+				SYSLOG("igfx", "GuC noME: hash patch failed %d", patcher.getError());
+				patcher.clearError();
+			} else {
+				SYSLOG("igfx", "GuC noME: hash patch applied");
 			}
 		}
 
